@@ -1,0 +1,38 @@
+{
+  "author": "Amr Hawila",
+  "build": {
+    "appId": "com.amrhawila.hawrs",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "oneClick": false,
+      "shortcutName": "حورص"
+    },
+    "productName": "Hawrs",
+    "win": {
+      "signAndEditExecutable": false,
+      "target": "nsis"
+    }
+  },
+  "description": "حورص - نظام إدارة محلات الملابس (نسخة تثبيت محلية)",
+  "devDependencies": {
+    "electron": "^35.7.5",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "UNLICENSED",
+  "main": "src/main.js",
+  "name": "hawrs",
+  "private": true,
+  "scripts": {
+    "dist:dir": "electron-builder --win dir",
+    "dist:win": "electron-builder --win nsis",
+    "server": "node src/server.js",
+    "start": "electron .",
+    "test": "node test/shop-day.test.js"
+  },
+  "version": "1.0.0"
+}

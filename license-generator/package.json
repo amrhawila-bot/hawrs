@@ -1,0 +1,1 @@
+{"description":"مولّد أكواد تفعيل حورص - برنامج منفصل لعمرو فقط، لا يُسلَّم للعميل أبدًا","main":"generator.js","name":"hawrs-license-generator","private":true,"scripts":{"init":"node generator.js init","start":"node generator.js serve"},"version":"1.0.0"}
