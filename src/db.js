@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice TEXT UNIQUE NOT NULL, shift_id INTEGER, user_id INTEGER, customer_id INTEGER, customer_name TEXT, customer_phone TEXT,
   subtotal_c INTEGER NOT NULL, discount_c INTEGER NOT NULL DEFAULT 0, coupon_code TEXT, tax_c INTEGER NOT NULL DEFAULT 0, total_c INTEGER NOT NULL, cogs_c INTEGER NOT NULL, profit_c INTEGER NOT NULL,
   pay_method TEXT NOT NULL CHECK(pay_method IN ('cash','card','credit')), paid_c INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('completed','returned','exchanged')),
-  return_shift_id INTEGER, returned_at TEXT, created_at TEXT NOT NULL);
+  return_shift_id INTEGER, returned_at TEXT, refund_method TEXT, refund_amount_c INTEGER, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), variant_id INTEGER, item_name TEXT, size TEXT, color TEXT, qty INTEGER NOT NULL, price_c INTEGER NOT NULL, purchase_c INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS customer_payments (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL, shift_id INTEGER, amount_c INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS suppliers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT);
@@ -34,6 +34,10 @@ function openDb(dataDir) {
   const db = new DatabaseSync(path.join(dataDir, 'hawrs.db'));
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
   db.exec(SCHEMA);
+  // Migrate databases created before refund tracking existed.
+  const orderCols = db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name);
+  if (!orderCols.includes('refund_method')) db.exec('ALTER TABLE orders ADD COLUMN refund_method TEXT');
+  if (!orderCols.includes('refund_amount_c')) db.exec('ALTER TABLE orders ADD COLUMN refund_amount_c INTEGER');
   return db;
 }
 module.exports = { openDb };

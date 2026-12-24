@@ -98,7 +98,7 @@ async function posScreen(){
 function drawItems(){
   const term = ($('#search')?.value||'').trim();
   $('#pos-items').innerHTML = items.filter(i=>!term||i.name.includes(term)||i.variants.some(v=>v.barcode===term)).map(i=>`
-    <div class="item-card">${i.photo?`<img src="${i.photo}">`:''}<h3>${esc(i.name)}</h3>
+    <div class="item-card">${i.photo?`<img src="${esc(i.photo)}">`:''}<h3>${esc(i.name)}</h3>
     <span class="price">${money(i.sale_c)}</span>
     ${i.variants.map(v=>`<button class="btn secondary" style="margin:4px" ${v.stock<=0?'disabled':''} onclick="addCart(${v.id})">${esc(v.size)} / ${esc(v.color)} — <span class="${stockCls(v.stock)}">${stockTxt(v.stock)}</span></button>`).join('')}
     </div>`).join('') || '<p>لا توجد أصناف. ضيف أصناف من الرفوف والمخزون.</p>';
@@ -152,7 +152,7 @@ async function itemsScreen(){
     <label>المقاسات والألوان والمخزون (سطر لكل مقاس/لون: مقاس,لون,كمية)</label>
     <textarea id="ivariants" rows="4" placeholder="M,أسود,10&#10;L,أسود,5"></textarea>
     <button class="btn" onclick="addItem()">حفظ الصنف</button></div>
-    <div class="grid">${items.map(i=>`<div class="item-card">${i.photo?`<img src="${i.photo}">`:''}
+    <div class="grid">${items.map(i=>`<div class="item-card">${i.photo?`<img src="${esc(i.photo)}">`:''}
       <h3>${esc(i.name)}</h3><span class="price">${money(i.sale_c)}</span>
       ${me.role==='owner'?`<p>الشراء: ${money(i.purchase_c)} — هامش القطعة: ${money(i.sale_c-i.purchase_c)}</p>`:''}
       <table>${i.variants.map(v=>`<tr><td>${esc(v.size)}/${esc(v.color)}</td><td class="${stockCls(v.stock)}">${stockTxt(v.stock)}</td><td dir="ltr">${esc(v.barcode)}</td></tr>`).join('')}</table>

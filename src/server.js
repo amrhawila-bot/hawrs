@@ -8,6 +8,7 @@ const { machineId, verifyActivationCode } = require('./license');
 
 const now = () => new Date().toISOString();
 const toC = (v) => Math.round(Number(v || 0) * 100);
+const finiteNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
 const hashPin = (pin) => { const s = crypto.randomBytes(16).toString('hex'); return s + ':' + crypto.scryptSync(String(pin), s, 32).toString('hex'); };
 const checkPin = (pin, stored) => { const [s, h] = String(stored).split(':'); return !!h && crypto.timingSafeEqual(Buffer.from(crypto.scryptSync(String(pin), s, 32).toString('hex')), Buffer.from(h)); };
 
@@ -23,6 +24,26 @@ function createServer(dataDir) {
   const setting = (k) => { const r = one('SELECT value FROM settings WHERE key=?', k); return r ? r.value : null; };
   const isActivated = () => { const r = one('SELECT * FROM activation WHERE id=1'); return !!(r && r.machine_id === MID && verifyActivationCode(r.code, MID)); };
   const openShift = () => one('SELECT * FROM shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1') || null;
+  function validPhoto(photo) {
+    if (photo === undefined || photo === null || photo === '') return null;
+    if (typeof photo !== 'string' || !/^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/.test(photo)) throw httpErr(400, 'صورة الصنف غير صالحة');
+    return photo;
+  }
+  function validMoney(v, label, { min = 0, allowZero = true } = {}) {
+    const n = finiteNum(v ?? 0);
+    if (n === null || n < min || (!allowZero && n === 0)) throw httpErr(400, label + ' غير صالح');
+    return n;
+  }
+  function validPercent(v, label) {
+    const n = finiteNum(v ?? 0);
+    if (n === null || n < 0 || n > 100) throw httpErr(400, label + ' لازم تكون من 0 لـ 100');
+    return n;
+  }
+  function validStock(v) {
+    const n = Number(v ?? 0);
+    if (!Number.isInteger(n) || n < 0) throw httpErr(400, 'المخزون لازم يكون عددًا صحيحًا صفر أو أكتر');
+    return n;
+  }
 
   function expectedCash(shift) {
     const cashSales = one("SELECT COALESCE(SUM(total_c),0) s FROM orders WHERE shift_id=? AND pay_method='cash' AND status='completed'", shift.id).s;
@@ -31,7 +52,7 @@ function createServer(dataDir) {
     const expenses = one('SELECT COALESCE(SUM(amount_c),0) s FROM expenses WHERE shift_id=?', shift.id).s;
     // Cash refunds for returns processed in this shift whose original sale was cash
     // and was NOT already excluded above (sale in an earlier shift).
-    const refunds = one("SELECT COALESCE(SUM(total_c),0) s FROM orders WHERE return_shift_id=? AND pay_method='cash' AND shift_id<>?", shift.id, shift.id).s;
+    const refunds = one("SELECT COALESCE(SUM(COALESCE(refund_amount_c,total_c)),0) s FROM orders WHERE return_shift_id=? AND COALESCE(refund_method,pay_method)='cash' AND shift_id<>?", shift.id, shift.id).s;
     return shift.float_c + cashSales + creditPaid + payments - expenses - refunds;
   }
 
@@ -40,7 +61,9 @@ function createServer(dataDir) {
       const dir = path.join(dataDir, 'backups');
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, 'hawrs-backup-' + new Date().toISOString().slice(0, 10) + '.json');
-      if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify(exportData(), null, 1));
+      const tmpFile = file + '.tmp';
+      fs.writeFileSync(tmpFile, JSON.stringify(exportData(), null, 1));
+      fs.renameSync(tmpFile, file);
     } catch (e) { console.error('backup failed', e.message); }
   }
   const TABLES = ['users','settings','items','variants','customers','shifts','orders','order_items','customer_payments','suppliers','purchases','expenses','offers','stocktakes','stocktake_lines','audit','counters'];
@@ -116,7 +139,9 @@ function createServer(dataDir) {
   }
   route('GET', '/api/items', (b, u) => itemsFor(u));
   route('POST', '/api/items', (b, u) => {
-    const r = run('INSERT INTO items(name,photo,purchase_c,sale_c,created_at) VALUES (?,?,?,?,?)', b.name, b.photo || null, toC(b.purchase), toC(b.sale), now());
+    ownerOnly(u);
+    if (!String(b.name || '').trim()) throw httpErr(400, 'اسم الصنف مطلوب');
+    const r = run('INSERT INTO items(name,photo,purchase_c,sale_c,created_at) VALUES (?,?,?,?,?)', b.name, validPhoto(b.photo), toC(validMoney(b.purchase, 'سعر الشراء')), toC(validMoney(b.sale, 'سعر البيع')), now());
     const itemId = Number(r.lastInsertRowid);
     for (const v of b.variants || []) addVariant(itemId, v);
     audit(u, 'إضافة صنف', b.name);
@@ -125,17 +150,18 @@ function createServer(dataDir) {
   function addVariant(itemId, v) {
     run("UPDATE counters SET value=value+1 WHERE key='barcode'");
     const code = String(one("SELECT value FROM counters WHERE key='barcode'").value);
-    const r = run('INSERT INTO variants(item_id,size,color,stock,barcode) VALUES (?,?,?,?,?)', itemId, v.size, v.color, Number(v.stock || 0), code);
+    const r = run('INSERT INTO variants(item_id,size,color,stock,barcode) VALUES (?,?,?,?,?)', itemId, v.size, v.color, validStock(v.stock), code);
     return Number(r.lastInsertRowid);
   }
   route('PUT', '/api/items/:id', (b, u, p) => {
+    ownerOnly(u);
     const it = one('SELECT * FROM items WHERE id=?', p.id); if (!it) throw httpErr(404, 'الصنف غير موجود');
-    run('UPDATE items SET name=?,photo=?,purchase_c=?,sale_c=? WHERE id=?', b.name ?? it.name, b.photo ?? it.photo,
-      u.role === 'owner' && b.purchase !== undefined ? toC(b.purchase) : it.purchase_c, b.sale !== undefined ? toC(b.sale) : it.sale_c, p.id);
+    run('UPDATE items SET name=?,photo=?,purchase_c=?,sale_c=? WHERE id=?', b.name ?? it.name, b.photo === undefined ? it.photo : validPhoto(b.photo),
+      b.purchase !== undefined ? toC(validMoney(b.purchase, 'سعر الشراء')) : it.purchase_c, b.sale !== undefined ? toC(validMoney(b.sale, 'سعر البيع')) : it.sale_c, p.id);
     // Preserve existing variant ids/barcodes (printed labels stay valid); add new combos only.
     for (const v of b.variants || []) {
       const ex = one('SELECT * FROM variants WHERE item_id=? AND size=? AND color=?', p.id, v.size, v.color);
-      if (ex) run('UPDATE variants SET stock=? WHERE id=?', Number(v.stock ?? ex.stock), ex.id);
+      if (ex) run('UPDATE variants SET stock=? WHERE id=?', validStock(v.stock ?? ex.stock), ex.id);
       else addVariant(Number(p.id), v);
     }
     audit(u, 'تعديل صنف', b.name || it.name);
@@ -152,13 +178,13 @@ function createServer(dataDir) {
   route('GET', '/api/shifts', () => q('SELECT * FROM shifts ORDER BY id DESC LIMIT 60'));
   route('POST', '/api/shifts/open', (b, u) => {
     if (openShift()) throw httpErr(409, 'في وردية مفتوحة بالفعل');
-    const r = run('INSERT INTO shifts(user_id,opened_at,float_c) VALUES (?,?,?)', u.id, now(), toC(b.float));
+    const r = run('INSERT INTO shifts(user_id,opened_at,float_c) VALUES (?,?,?)', u.id, now(), toC(validMoney(b.float, 'عهدة الوردية')));
     audit(u, 'فتح وردية', 'عهدة ' + (b.float || 0));
     return one('SELECT * FROM shifts WHERE id=?', Number(r.lastInsertRowid));
   });
   route('POST', '/api/shifts/close', (b, u) => {
     const s = openShift(); if (!s) throw httpErr(409, 'لا توجد وردية مفتوحة');
-    const expected = expectedCash(s); const counted = toC(b.counted);
+    const expected = expectedCash(s); const counted = toC(validMoney(b.counted, 'المبلغ المعدود'));
     run('UPDATE shifts SET closed_at=?,expected_c=?,counted_c=?,diff_c=? WHERE id=?', now(), expected, counted, counted - expected, s.id);
     audit(u, 'قفل وردية', `متوقع ${expected / 100} معدود ${counted / 100} فرق ${(counted - expected) / 100}`);
     return one('SELECT * FROM shifts WHERE id=?', s.id);
@@ -169,7 +195,11 @@ function createServer(dataDir) {
     const shift = openShift(); if (!shift) throw httpErr(409, 'افتح وردية الأول');
     if (!b.lines || !b.lines.length) throw httpErr(400, 'الفاتورة فاضية');
     const agg = new Map();
-    for (const l of b.lines) agg.set(Number(l.variant_id), (agg.get(Number(l.variant_id)) || 0) + Number(l.qty));
+    for (const l of b.lines) {
+      const qty = Number(l.qty);
+      if (!Number.isInteger(qty) || qty <= 0) throw httpErr(400, 'كمية كل صنف لازم تكون عددًا صحيحًا أكبر من صفر');
+      agg.set(Number(l.variant_id), (agg.get(Number(l.variant_id)) || 0) + qty);
+    }
     let subtotal = 0, cogs = 0; const lines = [];
     for (const [vid, qty] of agg) {
       const v = one('SELECT v.*,i.name item_name,i.sale_c,i.purchase_c FROM variants v JOIN items i ON i.id=v.item_id WHERE v.id=?', vid);
@@ -178,7 +208,7 @@ function createServer(dataDir) {
       subtotal += v.sale_c * qty; cogs += v.purchase_c * qty;
       lines.push({ v, qty });
     }
-    let discount = Math.round(subtotal * Number(b.discount_percent || 0) / 100);
+    let discount = Math.round(subtotal * validPercent(b.discount_percent, 'نسبة الخصم') / 100);
     let couponCode = null;
     if (b.coupon) {
       const offer = one('SELECT * FROM offers WHERE code=? AND active=1', String(b.coupon).trim());
@@ -187,22 +217,29 @@ function createServer(dataDir) {
       discount += Math.round((subtotal - discount) * offer.percent / 100);
       couponCode = offer.code;
     }
-    const taxPercent = Number(setting('tax_percent') || 0);
+    const taxPercent = validPercent(setting('tax_percent') || 0, 'نسبة الضريبة');
     const tax = Math.round((subtotal - discount) * taxPercent / 100);
     const total = subtotal - discount + tax;
     const profit = total - tax - cogs;
     const method = ['cash', 'card', 'credit'].includes(b.pay_method) ? b.pay_method : 'cash';
-    const paid = method === 'credit' ? Math.min(toC(b.paid), total) : total;
-    let customerId = null;
-    if (b.customer_phone) {
-      const ex = one('SELECT * FROM customers WHERE phone=?', b.customer_phone);
-      if (ex) { customerId = ex.id; run('UPDATE customers SET name=COALESCE(?,name),address=COALESCE(?,address) WHERE id=?', b.customer_name || null, b.customer_address || null, ex.id); }
-      else customerId = Number(run('INSERT INTO customers(name,phone,address,created_at) VALUES (?,?,?,?)', b.customer_name || null, b.customer_phone, b.customer_address || null, now()).lastInsertRowid);
+    let paid = total;
+    if (method === 'credit') {
+      paid = toC(validMoney(b.paid, 'المقدم'));
+      if (paid > total) throw httpErr(400, 'المقدم أكبر من إجمالي الفاتورة');
+    } else if (b.paid !== undefined && finiteNum(b.paid) !== null && Number(b.paid) < 0) {
+      throw httpErr(400, 'المبلغ المدفوع لا يمكن يكون سالب');
     }
-    run("UPDATE counters SET value=value+1 WHERE key='invoice'");
-    const invoice = 'INV-' + one("SELECT value FROM counters WHERE key='invoice'").value;
+    let customerId = null;
+    let invoice = null;
     db.exec('BEGIN');
     try {
+      if (b.customer_phone) {
+        const ex = one('SELECT * FROM customers WHERE phone=?', b.customer_phone);
+        if (ex) { customerId = ex.id; run('UPDATE customers SET name=COALESCE(?,name),address=COALESCE(?,address) WHERE id=?', b.customer_name || null, b.customer_address || null, ex.id); }
+        else customerId = Number(run('INSERT INTO customers(name,phone,address,created_at) VALUES (?,?,?,?)', b.customer_name || null, b.customer_phone, b.customer_address || null, now()).lastInsertRowid);
+      }
+      run("UPDATE counters SET value=value+1 WHERE key='invoice'");
+      invoice = 'INV-' + one("SELECT value FROM counters WHERE key='invoice'").value;
       const r = run(`INSERT INTO orders(invoice,shift_id,user_id,customer_id,customer_name,customer_phone,subtotal_c,discount_c,coupon_code,tax_c,total_c,cogs_c,profit_c,pay_method,paid_c,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, invoice, shift.id, u.id, customerId, b.customer_name || null, b.customer_phone || null,
         subtotal, discount, couponCode, tax, total, cogs, profit, method, paid, now());
@@ -234,14 +271,21 @@ function createServer(dataDir) {
     const o = one('SELECT * FROM orders WHERE id=?', p.id); if (!o) throw httpErr(404, 'الفاتورة غير موجودة');
     if (o.status !== 'completed') throw httpErr(409, 'الفاتورة مرتجعة بالفعل');
     const shift = openShift();
+    if (!shift) throw httpErr(409, 'افتح وردية الأول قبل تنفيذ المرتجع');
+    const refundMethod = b.refund_method === undefined ? o.pay_method : b.refund_method;
+    if (!['cash', 'card', 'credit'].includes(refundMethod)) throw httpErr(400, 'طريقة الاسترداد غير صالحة');
+    const maxRefund = o.pay_method === 'credit' ? o.paid_c : o.total_c;
+    const refundAmount = b.refund_amount === undefined ? maxRefund : toC(validMoney(b.refund_amount, 'مبلغ الاسترداد'));
+    if (refundAmount > maxRefund) throw httpErr(400, 'مبلغ الاسترداد أكبر من المدفوع في الفاتورة');
     db.exec('BEGIN');
     try {
       for (const i of q('SELECT * FROM order_items WHERE order_id=?', o.id))
         if (i.variant_id) run('UPDATE variants SET stock=stock+? WHERE id=?', i.qty, i.variant_id);
-      run('UPDATE orders SET status=?,return_shift_id=?,returned_at=? WHERE id=?', b.exchange ? 'exchanged' : 'returned', shift ? shift.id : null, now(), o.id);
+      run('UPDATE orders SET status=?,return_shift_id=?,returned_at=?,refund_method=?,refund_amount_c=? WHERE id=?',
+        b.exchange ? 'exchanged' : 'returned', shift.id, now(), refundMethod, refundAmount, o.id);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
-    audit(u, b.exchange ? 'استبدال' : 'مرتجع', o.invoice);
+    audit(u, b.exchange ? 'استبدال' : 'مرتجع', `${o.invoice} استرداد ${refundAmount / 100} ${refundMethod}`);
     return orderDetail(o.id, u);
   });
 
@@ -252,9 +296,16 @@ function createServer(dataDir) {
     FROM customers c ORDER BY c.id DESC`));
   route('POST', '/api/customers/:id/pay', (b, u, p) => {
     const shift = openShift(); if (!shift) throw httpErr(409, 'افتح وردية الأول');
-    run('INSERT INTO customer_payments(customer_id,shift_id,amount_c,created_at) VALUES (?,?,?,?)', p.id, shift.id, toC(b.amount), now());
-    audit(u, 'سداد آجل', String(b.amount));
-    return { ok: true };
+    const customer = one('SELECT * FROM customers WHERE id=?', p.id);
+    if (!customer) throw httpErr(404, 'العميل غير موجود');
+    const amount = toC(validMoney(b.amount, 'مبلغ السداد', { allowZero: false }));
+    const debt = one(`SELECT COALESCE((SELECT SUM(total_c-paid_c) FROM orders WHERE customer_id=? AND pay_method='credit' AND status='completed'),0)
+      - COALESCE((SELECT SUM(amount_c) FROM customer_payments WHERE customer_id=?),0) AS debt_c`, p.id, p.id).debt_c;
+    if (debt <= 0) throw httpErr(409, 'لا يوجد مبلغ مستحق على العميل');
+    if (amount > debt) throw httpErr(400, `السداد أكبر من المستحق على العميل (${debt / 100} جنيه)`);
+    run('INSERT INTO customer_payments(customer_id,shift_id,amount_c,created_at) VALUES (?,?,?,?)', p.id, shift.id, amount, now());
+    audit(u, 'سداد آجل', String(amount / 100));
+    return { ok: true, debt_c: debt - amount };
   });
 
   // ---- suppliers / purchases / expenses / offers ----
@@ -262,9 +313,9 @@ function createServer(dataDir) {
   route('POST', '/api/suppliers', (b, u) => { ownerOnly(u); const r = run('INSERT INTO suppliers(name,phone) VALUES (?,?)', b.name, b.phone || null); return { id: Number(r.lastInsertRowid) }; });
   route('POST', '/api/purchases', (b, u) => {
     ownerOnly(u);
-    const qty = Number(b.qty || 0);
+    const qty = validStock(b.qty || 0);
     const r = run('INSERT INTO purchases(supplier_id,description,amount_c,variant_id,qty,created_at) VALUES (?,?,?,?,?,?)',
-      b.supplier_id || null, b.description || null, toC(b.amount), b.variant_id || null, qty, now());
+      b.supplier_id || null, b.description || null, toC(validMoney(b.amount, 'مبلغ المشتريات')), b.variant_id || null, qty, now());
     if (b.variant_id && qty > 0) run('UPDATE variants SET stock=stock+? WHERE id=?', qty, b.variant_id);
     audit(u, 'مشتريات/استلام مخزون', `${b.description || ''} ${b.amount || 0}`);
     return { id: Number(r.lastInsertRowid) };
@@ -280,22 +331,25 @@ function createServer(dataDir) {
     run('DELETE FROM purchases WHERE id=?', p.id);
     audit(u, 'حذف مشتريات', String(p.id)); return { ok: true };
   });
-  route('GET', '/api/expenses', () => q('SELECT * FROM expenses ORDER BY id DESC LIMIT 100'));
+  route('GET', '/api/expenses', (b, u) => { ownerOnly(u); return q('SELECT * FROM expenses ORDER BY id DESC LIMIT 100'); });
   route('POST', '/api/expenses', (b, u) => {
+    ownerOnly(u);
+    if (!String(b.description || '').trim()) throw httpErr(400, 'وصف المصروف مطلوب');
     const shift = openShift();
-    const r = run('INSERT INTO expenses(shift_id,description,amount_c,created_at) VALUES (?,?,?,?)', shift ? shift.id : null, b.description, toC(b.amount), now());
+    const r = run('INSERT INTO expenses(shift_id,description,amount_c,created_at) VALUES (?,?,?,?)', shift ? shift.id : null, b.description, toC(validMoney(b.amount, 'مبلغ المصروف', { allowZero: false })), now());
     audit(u, 'مصروف', b.description + ' ' + b.amount);
     return { id: Number(r.lastInsertRowid) };
   });
   route('GET', '/api/offers', () => q('SELECT * FROM offers'));
   route('POST', '/api/offers', (b, u) => {
     ownerOnly(u);
-    const r = run('INSERT INTO offers(code,percent,min_total_c) VALUES (?,?,?)', String(b.code).trim(), Number(b.percent), toC(b.min_total));
+    const r = run('INSERT INTO offers(code,percent,min_total_c) VALUES (?,?,?)', String(b.code || '').trim(), validPercent(b.percent, 'نسبة العرض'), toC(validMoney(b.min_total, 'حد العرض')));
     audit(u, 'إضافة عرض', b.code); return { id: Number(r.lastInsertRowid) };
   });
 
   // ---- stocktake ----
   route('POST', '/api/stocktakes', (b, u) => {
+    ownerOnly(u);
     const r = run('INSERT INTO stocktakes(created_at) VALUES (?)', now());
     const id = Number(r.lastInsertRowid);
     for (const v of q('SELECT * FROM variants')) run('INSERT INTO stocktake_lines(stocktake_id,variant_id,system_qty) VALUES (?,?,?)', id, v.id, v.stock);
@@ -307,9 +361,12 @@ function createServer(dataDir) {
     st.lines = q(`SELECT l.*,v.size,v.color,i.name item_name FROM stocktake_lines l JOIN variants v ON v.id=l.variant_id JOIN items i ON i.id=v.item_id WHERE l.stocktake_id=?`, id);
     return st;
   }
-  route('GET', '/api/stocktakes/:id', (b, u, p) => stocktakeDetail(p.id));
+  route('GET', '/api/stocktakes/:id', (b, u, p) => { ownerOnly(u); return stocktakeDetail(p.id); });
   route('PUT', '/api/stocktakes/:id/lines', (b, u, p) => {
-    for (const l of b.lines || []) run('UPDATE stocktake_lines SET counted_qty=? WHERE stocktake_id=? AND variant_id=?', Number(l.counted), p.id, l.variant_id);
+    ownerOnly(u);
+    const st = one('SELECT * FROM stocktakes WHERE id=?', p.id); if (!st) throw httpErr(404, 'الجرد غير موجود');
+    if (st.status !== 'open') throw httpErr(409, 'الجرد مطبق بالفعل');
+    for (const l of b.lines || []) run('UPDATE stocktake_lines SET counted_qty=? WHERE stocktake_id=? AND variant_id=?', validStock(l.counted), p.id, l.variant_id);
     return stocktakeDetail(p.id);
   });
   route('POST', '/api/stocktakes/:id/apply', (b, u, p) => {
@@ -385,7 +442,9 @@ function createServer(dataDir) {
           user = sessions.get(req.headers['x-token'] || '');
           if (!user) throw httpErr(401, 'سجل الدخول الأول');
         }
-        return send(200, await r.fn(body, user, params, url.searchParams));
+        const result = await r.fn(body, user, params, url.searchParams);
+        if (req.method !== 'GET') dailyBackup();
+        return send(200, result);
       }
       return send(404, { error: 'غير موجود' });
     } catch (e) {
