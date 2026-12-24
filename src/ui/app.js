@@ -49,8 +49,11 @@ async function login(){ try{ const r=await api('POST','/api/login',{pin:$('#pin'
 function logout(){ token=''; localStorage.removeItem('hawrs_token'); me=null; boot(); }
 
 const SCREENS = [['pos','غرفة القياس (الكاشير)'],['items','الرفوف والمخزون'],['orders','سجل الأوردرات'],['customers','العملاء والآجل'],['shifts','الورديات والدرج'],['stocktake','الجرد'],['reports','التقارير'],['more','الموردين والمصروفات'],['settings','الإعدادات']];
+// Cashier sells only: stocktake, reports, suppliers and expenses are the
+// owner's screens (the server also enforces this with 403).
+const OWNER_SCREENS = ['stocktake','reports','more'];
 function shell(){
-  const nav = SCREENS.filter(([k]) => me.role==='owner' || !['reports'].includes(k))
+  const nav = SCREENS.filter(([k]) => me.role==='owner' || !OWNER_SCREENS.includes(k))
     .map(([k,label])=>`<button class="${screen===k?'active':''}" onclick="go('${k}')">${label}</button>`).join('');
   $('#app').innerHTML = `<header><h1>حورص</h1><span class="store">${esc(settings.store_name||'')}</span>
     <span>${esc(me.name)} (${me.role==='owner'?'صاحب المحل':'كاشير'})</span>
@@ -60,6 +63,7 @@ function shell(){
 }
 async function go(k){ screen=k; const m=await api('GET','/api/me'); shift=m.shift; settings=m.settings; shell(); }
 async function render(){
+  if (me.role!=='owner' && OWNER_SCREENS.includes(screen)) screen='pos';
   try{
     if (screen==='pos') return posScreen();
     if (screen==='items') return itemsScreen();
@@ -144,14 +148,14 @@ function printInvoice(o){
 let photoData = '';
 async function itemsScreen(){
   items = await api('GET','/api/items');
-  $('#main').innerHTML = `<div class="card"><h2>إضافة صنف</h2>
+  $('#main').innerHTML = `${me.role==='owner'?`<div class="card"><h2>إضافة صنف</h2>
     <label>اسم الصنف</label><input id="iname">
     <label>صورة الصنف</label><input type="file" accept="image/*" onchange="readPhoto(this)">
-    ${me.role==='owner'?'<label>سعر الشراء</label><input id="ipurchase" type="number">':''}
+    <label>سعر الشراء</label><input id="ipurchase" type="number">
     <label>سعر البيع</label><input id="isale" type="number">
     <label>المقاسات والألوان والمخزون (سطر لكل مقاس/لون: مقاس,لون,كمية)</label>
     <textarea id="ivariants" rows="4" placeholder="M,أسود,10&#10;L,أسود,5"></textarea>
-    <button class="btn" onclick="addItem()">حفظ الصنف</button></div>
+    <button class="btn" onclick="addItem()">حفظ الصنف</button></div>`:''}
     <div class="grid">${items.map(i=>`<div class="item-card">${i.photo?`<img src="${esc(i.photo)}">`:''}
       <h3>${esc(i.name)}</h3><span class="price">${money(i.sale_c)}</span>
       ${me.role==='owner'?`<p>الشراء: ${money(i.purchase_c)} — هامش القطعة: ${money(i.sale_c-i.purchase_c)}</p>`:''}
@@ -265,7 +269,7 @@ async function drawReport(){
 /* Suppliers / expenses / offers */
 async function moreScreen(){
   items = await api('GET','/api/items');
-  const expenses = await api('GET','/api/expenses');
+  const expenses = me.role==='owner' ? await api('GET','/api/expenses') : [];
   const offers = await api('GET','/api/offers');
   let sup = {suppliers:[],purchases:[]};
   if (me.role==='owner') sup = await api('GET','/api/suppliers');

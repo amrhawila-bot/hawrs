@@ -69,11 +69,40 @@ function check(name, cond, extra) { assert(cond, name + ' ' + (extra || '')); pa
   check('stored-XSS photo rejected', r.status === 400);
   const uiJs = await (await fetch(base + '/app.js')).text();
   check('item photo escaped in UI', (uiJs.match(/esc\(i\.photo\)/g) || []).length >= 2 && !uiJs.includes('src="${i.photo}"'));
+  check('cashier UI hides stocktake/reports/suppliers-expenses screens',
+    uiJs.includes("const OWNER_SCREENS = ['stocktake','reports','more']") &&
+    uiJs.includes('!OWNER_SCREENS.includes(k)') &&
+    uiJs.includes("OWNER_SCREENS.includes(screen)) screen='pos'"));
+  check('cashier UI hides add-item form and never fetches expenses',
+    uiJs.includes("${me.role==='owner'?`<div class=\"card\"><h2>إضافة صنف</h2>") &&
+    uiJs.includes("const expenses = me.role==='owner' ? await api('GET','/api/expenses') : [];"));
   const items = (await api('GET', '/api/items', null, owner)).data;
   const V = (name, size, color) => items.find((i) => i.name === name).variants.find((v) => v.size === size && v.color === color);
   const hoodieM = V('هودي', 'M', 'أسود'), hoodieL = V('هودي', 'L', 'أسود'), hoodieGrey = V('هودي', 'M', 'رمادي');
   const teeM = V('تيشيرت', 'M', 'أبيض'), teeL = V('تيشيرت', 'L', 'أبيض');
   check('barcodes unique per variant', new Set(items.flatMap((i) => i.variants.map((v) => v.barcode))).size === 5);
+
+  // No partial save: a 400 must leave DB and daily backup exactly as before.
+  const dailyPath = path.join(tmp, 'data', 'backups', 'hawrs-backup-' + new Date().toISOString().slice(0, 10) + '.json');
+  const backupBefore = fs.readFileSync(dailyPath, 'utf8');
+  r = await api('PUT', '/api/items/' + hoodieId, { name: 'اسم مرفوض', sale: 1, variants: [
+    { size: 'M', color: 'أسود', stock: 999 }, { size: 'L', color: 'أسود', stock: -1 }] }, owner);
+  check('item update with bad variant rejected 400', r.status === 400);
+  let hoodieNow = (await api('GET', '/api/items', null, owner)).data.find((i) => i.id === hoodieId);
+  check('failed item update saved nothing (name/price/stock intact)',
+    hoodieNow.name === 'هودي' && hoodieNow.sale_c === 85000 &&
+    hoodieNow.variants.find((v) => v.id === hoodieM.id).stock === 10);
+  check('daily backup untouched by failed update', fs.readFileSync(dailyPath, 'utf8') === backupBefore);
+  r = await api('POST', '/api/items', { name: 'صنف جزئي', purchase: 1, sale: 2, variants: [
+    { size: 'M', color: 'أسود', stock: 1 }, { size: 'L', color: 'أسود', stock: -2 }] }, owner);
+  check('item create with bad variant rejected 400', r.status === 400);
+  check('failed item create saved no item',
+    !(await api('GET', '/api/items', null, owner)).data.some((i) => i.name === 'صنف جزئي'));
+  r = await api('PUT', '/api/items/' + hoodieId, { sale: 851, variants: [{ size: 'M', color: 'أسود', stock: 10 }] }, owner);
+  check('valid item update succeeds', r.status === 200);
+  check('daily backup refreshed with new data after success',
+    JSON.parse(fs.readFileSync(dailyPath, 'utf8')).tables.items.find((i) => i.id === hoodieId).sale_c === 85100);
+  await api('PUT', '/api/items/' + hoodieId, { sale: 850, variants: [{ size: 'M', color: 'أسود', stock: 10 }] }, owner);
 
   // Sale before shift blocked, then open shift 500
   r = await api('POST', '/api/orders', { lines: [{ variant_id: hoodieM.id, qty: 1 }], pay_method: 'cash' }, cashier);
@@ -173,6 +202,11 @@ function check(name, cond, extra) { assert(cond, name + ' ' + (extra || '')); pa
   const lines = r.data.lines.map((l) => ({ variant_id: l.variant_id, counted: l.variant_id === hoodieL.id ? 3 : l.system_qty }));
   r = await api('PUT', `/api/stocktakes/${stId}/lines`, { lines }, cashier);
   check('cashier stocktake count entry blocked', r.status === 403);
+  const badLines = lines.map((l, i) => (i === 0 ? { ...l, counted: 999 } : i === 1 ? { ...l, counted: -1 } : l));
+  r = await api('PUT', `/api/stocktakes/${stId}/lines`, { lines: badLines }, owner);
+  check('stocktake lines with bad count rejected 400', r.status === 400);
+  r = await api('GET', `/api/stocktakes/${stId}`, null, owner);
+  check('failed stocktake save kept no partial counts', r.data.lines.every((l) => l.counted_qty === null));
   await api('PUT', `/api/stocktakes/${stId}/lines`, { lines }, owner);
   r = await api('POST', `/api/stocktakes/${stId}/apply`, {}, cashier);
   check('cashier stocktake apply blocked', r.status === 403);
@@ -216,6 +250,82 @@ function check(name, cond, extra) { assert(cond, name + ' ' + (extra || '')); pa
   const backupFile = path.join(tmp, 'data', 'backups', 'hawrs-backup-' + new Date().toISOString().slice(0, 10) + '.json');
   const daily = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
   check('daily backup refreshed through the day', daily.tables.orders.length === 5 && daily.tables.expenses.length === 1 && daily.tables.orders.some((o) => o.refund_amount_c === 85000));
+
+  // ---- Return settlement + drawer expected, fresh shift float 0 ----
+  await api('POST', '/api/shifts/open', { float: 0 }, cashier);
+  r = await api('POST', '/api/items', { name: 'صنف مرتجع', purchase: 40, sale: 100, variants: [{ size: 'M', color: 'أسود', stock: 20 }] }, owner);
+  const retItemId = r.data.id;
+  const retVariant = (await api('GET', '/api/items', null, owner)).data.find((i) => i.id === retItemId).variants[0];
+  const expectedNow = async () => (await api('GET', '/api/shifts/current', null, owner)).data.expected_c;
+  const sellRet = (body) => api('POST', '/api/orders', { lines: [{ variant_id: retVariant.id, qty: 1 }], ...body }, cashier);
+
+  // Credit return after later payment: 100, deposit 20, payment 30 -> refund 50 cash, debt 0
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل آجل', customer_phone: '01000000077' });
+  const creditOrderId = r.data.id;
+  customers = (await api('GET', '/api/customers', null, owner)).data;
+  const creditCust = customers.find((c) => c.phone === '01000000077');
+  await api('POST', `/api/customers/${creditCust.id}/pay`, { amount: 30 }, cashier);
+  customers = (await api('GET', '/api/customers', null, owner)).data;
+  check('credit debt 50 before return', customers.find((c) => c.id === creditCust.id).debt_c === 5000);
+  r = await api('POST', `/api/orders/${creditOrderId}/return`, { refund_amount: 51 }, owner);
+  check('refund above actually-paid (50) rejected', r.status === 400);
+  r = await api('POST', `/api/orders/${creditOrderId}/return`, {}, owner);
+  check('credit return refunds deposit+payments 50 in cash',
+    r.status === 200 && r.data.refund_method === 'cash' && r.data.refund_amount_c === 5000 && r.data.paid_before_return_c === 5000,
+    JSON.stringify({ m: r.data.refund_method, a: r.data.refund_amount_c }));
+  customers = (await api('GET', '/api/customers', null, owner)).data;
+  check('credit return leaves debt 0, never negative', customers.find((c) => c.id === creditCust.id).debt_c === 0);
+  check('drawer expected 0 after credit return (20+30-50)', (await expectedNow()) === 0);
+
+  // Drawer expected by refund method, same shift
+  r = await sellRet({ pay_method: 'cash' });
+  await api('POST', `/api/orders/${r.data.id}/return`, { refund_method: 'cash' }, owner);
+  check('cash sale -> cash refund: expected 0', (await expectedNow()) === 0);
+  r = await sellRet({ pay_method: 'cash' });
+  r = await api('POST', `/api/orders/${r.data.id}/return`, { refund_method: 'card' }, owner);
+  check('cash sale -> card refund recorded', r.data.refund_method === 'card' && r.data.refund_amount_c === 10000);
+  check('cash sale -> card refund: cash stays, expected 100', (await expectedNow()) === 10000);
+  r = await sellRet({ pay_method: 'card' });
+  await api('POST', `/api/orders/${r.data.id}/return`, {}, owner);
+  check('card sale -> card refund: expected still 100', (await expectedNow()) === 10000);
+  r = await sellRet({ pay_method: 'card' });
+  await api('POST', `/api/orders/${r.data.id}/return`, { refund_method: 'cash' }, owner);
+  check('card sale -> cash refund: expected back to 0', (await expectedNow()) === 0);
+
+  // Store-credit refund: deposit 20 returned as credit -> debt -20 (shop owes), cash stays
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل رصيد', customer_phone: '01000000078' });
+  await api('POST', `/api/orders/${r.data.id}/return`, { refund_method: 'credit' }, owner);
+  customers = (await api('GET', '/api/customers', null, owner)).data;
+  check('store-credit refund leaves -20 customer credit',
+    customers.find((c) => c.phone === '01000000078').debt_c === -2000);
+  check('store-credit refund keeps deposit cash, expected 20', (await expectedNow()) === 2000);
+
+  // ---- Restore validation: incomplete backups rejected, data untouched ----
+  const goodBackup = (await api('GET', '/api/backup', null, owner)).data;
+  const itemCountBefore = (await api('GET', '/api/items', null, owner)).data.length;
+  r = await api('POST', '/api/restore', { app: 'hawrs', tables: {} }, owner);
+  check('empty-tables restore rejected 400', r.status === 400);
+  const missingTable = JSON.parse(JSON.stringify(goodBackup)); delete missingTable.tables.expenses;
+  r = await api('POST', '/api/restore', missingTable, owner);
+  check('restore missing a table rejected 400', r.status === 400);
+  const brokenRow = JSON.parse(JSON.stringify(goodBackup)); brokenRow.tables.items[0].sale_c = 'x';
+  r = await api('POST', '/api/restore', brokenRow, owner);
+  check('restore with broken row rejected 400', r.status === 400);
+  const noOwner = JSON.parse(JSON.stringify(goodBackup)); noOwner.tables.users = noOwner.tables.users.filter((u) => u.role !== 'owner');
+  r = await api('POST', '/api/restore', noOwner, owner);
+  check('restore without owner rejected 400', r.status === 400);
+  r = await api('GET', '/api/items', null, owner);
+  check('rejected restores left data and session intact', r.status === 200 && r.data.length === itemCountBefore);
+  await api('POST', '/api/items', { name: 'علامة بعد النسخة', purchase: 1, sale: 2, variants: [] }, owner);
+  r = await api('POST', '/api/restore', goodBackup, owner);
+  check('valid restore succeeds', r.status === 200 && r.data.ok === true);
+  r = await api('GET', '/api/items', null, owner);
+  check('restore clears sessions (relogin required)', r.status === 401);
+  r = await api('POST', '/api/login', { pin: '1234' });
+  const owner2 = r.data.token;
+  r = await api('GET', '/api/items', null, owner2);
+  check('restored data: marker gone, return item present',
+    !r.data.some((i) => i.name === 'علامة بعد النسخة') && r.data.some((i) => i.name === 'صنف مرتجع'));
 
   // Restart stays activated, data persists
   await new Promise((res) => server.close(res));

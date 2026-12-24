@@ -45,15 +45,63 @@ function createServer(dataDir) {
     return n;
   }
 
+  // Run fn in one transaction: any error rolls back every write fn made,
+  // so a rejected request never leaves a partial save behind.
+  function tx(fn) {
+    db.exec('BEGIN');
+    try { const r = fn(); db.exec('COMMIT'); return r; }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+  }
+
   function expectedCash(shift) {
-    const cashSales = one("SELECT COALESCE(SUM(total_c),0) s FROM orders WHERE shift_id=? AND pay_method='cash' AND status='completed'", shift.id).s;
-    const creditPaid = one("SELECT COALESCE(SUM(paid_c),0) s FROM orders WHERE shift_id=? AND pay_method='credit' AND status='completed'", shift.id).s;
+    // Drawer cash = actual cash in minus actual cash out during this shift,
+    // whatever the order's current status:
+    //  in : cash-sale totals and credit-sale deposits received in this shift
+    //       (a later return does not erase that the cash was received),
+    //       plus customer debt payments (cash) in this shift;
+    //  out: expenses, plus refunds actually paid in cash in this shift.
+    // A card refund never touches the drawer, so a cash sale refunded to a
+    // card leaves its cash in the drawer; a card sale refunded in cash takes
+    // cash out. Legacy returns without refund fields fall back to the
+    // original pay method / amount actually paid.
+    const cashIn = one(`SELECT COALESCE(SUM(CASE WHEN pay_method='cash' THEN total_c
+      WHEN pay_method='credit' THEN paid_c ELSE 0 END),0) s FROM orders WHERE shift_id=?`, shift.id).s;
     const payments = one('SELECT COALESCE(SUM(amount_c),0) s FROM customer_payments WHERE shift_id=?', shift.id).s;
     const expenses = one('SELECT COALESCE(SUM(amount_c),0) s FROM expenses WHERE shift_id=?', shift.id).s;
-    // Cash refunds for returns processed in this shift whose original sale was cash
-    // and was NOT already excluded above (sale in an earlier shift).
-    const refunds = one("SELECT COALESCE(SUM(COALESCE(refund_amount_c,total_c)),0) s FROM orders WHERE return_shift_id=? AND COALESCE(refund_method,pay_method)='cash' AND shift_id<>?", shift.id, shift.id).s;
-    return shift.float_c + cashSales + creditPaid + payments - expenses - refunds;
+    const cashRefunds = one(`SELECT COALESCE(SUM(COALESCE(refund_amount_c,
+      CASE WHEN pay_method='credit' THEN paid_c ELSE total_c END)),0) s
+      FROM orders WHERE return_shift_id=? AND COALESCE(refund_method,pay_method)='cash'`, shift.id).s;
+    return shift.float_c + cashIn + payments - expenses - cashRefunds;
+  }
+
+  // Customer debt (piasters) as a SQL expression over a customer-id expression.
+  // Completed credit sales add (total - deposit); every debt payment subtracts.
+  // A returned/exchanged credit sale no longer adds its balance, so its
+  // settlement must be added back or the payments would drive debt negative:
+  //  - refunded in cash/card: the customer got refund_amount back, so add
+  //    (refund_amount - deposit); any shortfall stays as shop-owes-customer.
+  //  - refunded as store credit: add (payments allocated to that order -
+  //    refund_amount), leaving exactly the granted credit as negative debt.
+  // paid_before_return_c (deposit + allocated payments) is recorded at return.
+  function debtExpr(cust) {
+    return `(COALESCE((SELECT SUM(total_c-paid_c) FROM orders WHERE customer_id=${cust} AND pay_method='credit' AND status='completed'),0)
+      - COALESCE((SELECT SUM(amount_c) FROM customer_payments WHERE customer_id=${cust}),0)
+      + COALESCE((SELECT SUM(CASE WHEN refund_method='credit'
+          THEN COALESCE(paid_before_return_c,paid_c)-paid_c-COALESCE(refund_amount_c,paid_c)
+          ELSE COALESCE(refund_amount_c,paid_c)-paid_c END)
+        FROM orders WHERE customer_id=${cust} AND pay_method='credit' AND status IN ('returned','exchanged')),0))`;
+  }
+  // Debt payments carry no order link (the UI pays the customer's total debt),
+  // so allocate them FIFO to the customer's credit orders, oldest first.
+  function allocatedPayments(order) {
+    if (!order.customer_id) return 0;
+    let pool = one('SELECT COALESCE(SUM(amount_c),0) s FROM customer_payments WHERE customer_id=?', order.customer_id).s;
+    for (const o of q("SELECT id,total_c,paid_c FROM orders WHERE customer_id=? AND pay_method='credit' ORDER BY id", order.customer_id)) {
+      const alloc = Math.min(Math.max(o.total_c - o.paid_c, 0), pool);
+      if (o.id === order.id) return alloc;
+      pool -= alloc;
+    }
+    return 0;
   }
 
   function dailyBackup() {
@@ -72,19 +120,84 @@ function createServer(dataDir) {
     for (const t of TABLES) data.tables[t] = q('SELECT * FROM ' + t);
     return data;
   }
+  // Validate a backup completely BEFORE touching current data: structure,
+  // every required table, row/column shapes and types, primary-key
+  // uniqueness, an owner account, counters, and cross-table references.
+  // Anything incomplete is rejected with current data untouched.
+  function validateBackup(data) {
+    const bad = (msg) => { throw httpErr(400, 'ملف نسخة غير صالح: ' + msg); };
+    if (!data || typeof data !== 'object' || Array.isArray(data)) bad('ليست نسخة حورص');
+    if (data.app !== 'hawrs') bad('ليست نسخة حورص');
+    if (data.version !== 1) bad('إصدار النسخة غير مدعوم');
+    if (!data.tables || typeof data.tables !== 'object' || Array.isArray(data.tables)) bad('لا توجد جداول');
+    for (const t of Object.keys(data.tables)) if (!TABLES.includes(t)) bad('جدول غير معروف: ' + t);
+    const ids = {};
+    for (const t of TABLES) {
+      const rows = data.tables[t];
+      if (!Array.isArray(rows)) bad('جدول ناقص أو غير صالح: ' + t);
+      const cols = q(`PRAGMA table_info(${t})`);
+      const byName = new Map(cols.map((c) => [c.name, c]));
+      const pk = cols.filter((c) => c.pk).map((c) => c.name);
+      const seenPk = new Set();
+      ids[t] = new Set();
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) bad('سطر غير صالح في ' + t);
+        for (const k of Object.keys(row)) if (!byName.has(k)) bad(`عمود غير معروف ${t}.${k}`);
+        for (const c of cols) {
+          const v = row[c.name];
+          if (v === undefined) {
+            // Older backups may miss columns added later; only nullable or
+            // defaulted columns may be absent.
+            if (c.notnull && c.dflt_value === null) bad(`عمود مطلوب ناقص ${t}.${c.name}`);
+            continue;
+          }
+          if (v === null) { if (c.notnull) bad(`قيمة فارغة في عمود مطلوب ${t}.${c.name}`); continue; }
+          if (/INT/.test(c.type)) { if (!Number.isInteger(v)) bad(`قيمة غير صحيحة في ${t}.${c.name}`); }
+          else if (typeof v !== 'string') bad(`قيمة غير نصية في ${t}.${c.name}`);
+        }
+        if (pk.length) {
+          const key = pk.map((k) => String(row[k])).join('|');
+          if (seenPk.has(key)) bad('مفتاح مكرر في ' + t);
+          seenPk.add(key);
+          if (pk.length === 1) ids[t].add(row[pk[0]]);
+        }
+      }
+    }
+    if (!data.tables.users.some((u) => u.role === 'owner')) bad('لا يوجد حساب صاحب محل');
+    for (const u of data.tables.users) if (!['owner', 'cashier'].includes(u.role)) bad('دور مستخدم غير صالح');
+    const counterKeys = new Set(data.tables.counters.map((c) => c.key));
+    if (!counterKeys.has('invoice') || !counterKeys.has('barcode')) bad('عدادات ناقصة');
+    for (const o of data.tables.orders) {
+      if (!['cash', 'card', 'credit'].includes(o.pay_method)) bad('طريقة دفع غير صالحة');
+      if (o.status !== undefined && !['completed', 'returned', 'exchanged'].includes(o.status)) bad('حالة فاتورة غير صالحة');
+    }
+    const ref = (table, col, target) => {
+      for (const row of data.tables[table]) {
+        const v = row[col];
+        if (v !== null && v !== undefined && !ids[target].has(v)) bad(`مرجع مكسور ${table}.${col}`);
+      }
+    };
+    ref('variants', 'item_id', 'items');
+    ref('shifts', 'user_id', 'users');
+    ref('orders', 'shift_id', 'shifts'); ref('orders', 'user_id', 'users');
+    ref('orders', 'customer_id', 'customers'); ref('orders', 'return_shift_id', 'shifts');
+    ref('order_items', 'order_id', 'orders'); ref('order_items', 'variant_id', 'variants');
+    ref('customer_payments', 'customer_id', 'customers'); ref('customer_payments', 'shift_id', 'shifts');
+    ref('purchases', 'supplier_id', 'suppliers'); ref('purchases', 'variant_id', 'variants');
+    ref('expenses', 'shift_id', 'shifts');
+    ref('stocktake_lines', 'stocktake_id', 'stocktakes'); ref('stocktake_lines', 'variant_id', 'variants');
+  }
   function importData(data) {
-    if (!data || data.app !== 'hawrs' || !data.tables) throw new Error('ملف نسخة غير صالح');
-    db.exec('BEGIN');
-    try {
+    validateBackup(data);
+    tx(() => {
       for (const t of [...TABLES].reverse()) run('DELETE FROM ' + t);
       for (const t of TABLES) {
-        for (const row of data.tables[t] || []) {
+        for (const row of data.tables[t]) {
           const cols = Object.keys(row);
           run(`INSERT INTO ${t}(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...cols.map((c) => row[c]));
         }
       }
-      db.exec('COMMIT');
-    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    });
   }
 
   const routes = [];
@@ -138,12 +251,30 @@ function createServer(dataDir) {
     }));
   }
   route('GET', '/api/items', (b, u) => itemsFor(u));
+  // Validate every variant before any write, so one bad line rejects the
+  // whole request instead of saving the lines before it.
+  function validVariants(variants) {
+    if (variants === undefined) return [];
+    if (!Array.isArray(variants)) throw httpErr(400, 'المقاسات والألوان غير صالحة');
+    return variants.map((v) => {
+      if (!v || typeof v !== 'object' || !String(v.size || '').trim() || !String(v.color || '').trim())
+        throw httpErr(400, 'كل مقاس/لون لازم يكون له مقاس ولون');
+      return { size: String(v.size), color: String(v.color), stock: v.stock === undefined ? undefined : validStock(v.stock) };
+    });
+  }
   route('POST', '/api/items', (b, u) => {
     ownerOnly(u);
     if (!String(b.name || '').trim()) throw httpErr(400, 'اسم الصنف مطلوب');
-    const r = run('INSERT INTO items(name,photo,purchase_c,sale_c,created_at) VALUES (?,?,?,?,?)', b.name, validPhoto(b.photo), toC(validMoney(b.purchase, 'سعر الشراء')), toC(validMoney(b.sale, 'سعر البيع')), now());
-    const itemId = Number(r.lastInsertRowid);
-    for (const v of b.variants || []) addVariant(itemId, v);
+    const photo = validPhoto(b.photo);
+    const purchaseC = toC(validMoney(b.purchase, 'سعر الشراء'));
+    const saleC = toC(validMoney(b.sale, 'سعر البيع'));
+    const variants = validVariants(b.variants).map((v) => ({ ...v, stock: v.stock ?? 0 }));
+    const itemId = tx(() => {
+      const r = run('INSERT INTO items(name,photo,purchase_c,sale_c,created_at) VALUES (?,?,?,?,?)', b.name, photo, purchaseC, saleC, now());
+      const id = Number(r.lastInsertRowid);
+      for (const v of variants) addVariant(id, v);
+      return id;
+    });
     audit(u, 'إضافة صنف', b.name);
     return { id: itemId };
   });
@@ -156,15 +287,23 @@ function createServer(dataDir) {
   route('PUT', '/api/items/:id', (b, u, p) => {
     ownerOnly(u);
     const it = one('SELECT * FROM items WHERE id=?', p.id); if (!it) throw httpErr(404, 'الصنف غير موجود');
-    run('UPDATE items SET name=?,photo=?,purchase_c=?,sale_c=? WHERE id=?', b.name ?? it.name, b.photo === undefined ? it.photo : validPhoto(b.photo),
-      b.purchase !== undefined ? toC(validMoney(b.purchase, 'سعر الشراء')) : it.purchase_c, b.sale !== undefined ? toC(validMoney(b.sale, 'سعر البيع')) : it.sale_c, p.id);
-    // Preserve existing variant ids/barcodes (printed labels stay valid); add new combos only.
-    for (const v of b.variants || []) {
-      const ex = one('SELECT * FROM variants WHERE item_id=? AND size=? AND color=?', p.id, v.size, v.color);
-      if (ex) run('UPDATE variants SET stock=? WHERE id=?', validStock(v.stock ?? ex.stock), ex.id);
-      else addVariant(Number(p.id), v);
-    }
-    audit(u, 'تعديل صنف', b.name || it.name);
+    // Validate the whole request first; only then write, in one transaction.
+    if (b.name !== undefined && !String(b.name).trim()) throw httpErr(400, 'اسم الصنف مطلوب');
+    const name = b.name ?? it.name;
+    const photo = b.photo === undefined ? it.photo : validPhoto(b.photo);
+    const purchaseC = b.purchase !== undefined ? toC(validMoney(b.purchase, 'سعر الشراء')) : it.purchase_c;
+    const saleC = b.sale !== undefined ? toC(validMoney(b.sale, 'سعر البيع')) : it.sale_c;
+    const variants = validVariants(b.variants);
+    tx(() => {
+      run('UPDATE items SET name=?,photo=?,purchase_c=?,sale_c=? WHERE id=?', name, photo, purchaseC, saleC, p.id);
+      // Preserve existing variant ids/barcodes (printed labels stay valid); add new combos only.
+      for (const v of variants) {
+        const ex = one('SELECT * FROM variants WHERE item_id=? AND size=? AND color=?', p.id, v.size, v.color);
+        if (ex) run('UPDATE variants SET stock=? WHERE id=?', v.stock ?? ex.stock, ex.id);
+        else addVariant(Number(p.id), { ...v, stock: v.stock ?? 0 });
+      }
+    });
+    audit(u, 'تعديل صنف', name);
     return { ok: true };
   });
   route('DELETE', '/api/items/:id', (b, u, p) => {
@@ -272,35 +411,37 @@ function createServer(dataDir) {
     if (o.status !== 'completed') throw httpErr(409, 'الفاتورة مرتجعة بالفعل');
     const shift = openShift();
     if (!shift) throw httpErr(409, 'افتح وردية الأول قبل تنفيذ المرتجع');
-    const refundMethod = b.refund_method === undefined ? o.pay_method : b.refund_method;
+    // Money actually paid on this invoice: for a credit sale that is the
+    // deposit plus later debt payments allocated to it (FIFO), not just the
+    // deposit. The deposit/payments were cash, so a credit return refunds
+    // cash by default; 'credit' remains available as store credit.
+    const paidBeforeReturn = o.pay_method === 'credit'
+      ? Math.min(o.total_c, o.paid_c + allocatedPayments(o)) : o.total_c;
+    const refundMethod = b.refund_method === undefined
+      ? (o.pay_method === 'credit' ? 'cash' : o.pay_method) : b.refund_method;
     if (!['cash', 'card', 'credit'].includes(refundMethod)) throw httpErr(400, 'طريقة الاسترداد غير صالحة');
-    const maxRefund = o.pay_method === 'credit' ? o.paid_c : o.total_c;
+    const maxRefund = paidBeforeReturn;
     const refundAmount = b.refund_amount === undefined ? maxRefund : toC(validMoney(b.refund_amount, 'مبلغ الاسترداد'));
     if (refundAmount > maxRefund) throw httpErr(400, 'مبلغ الاسترداد أكبر من المدفوع في الفاتورة');
-    db.exec('BEGIN');
-    try {
+    tx(() => {
       for (const i of q('SELECT * FROM order_items WHERE order_id=?', o.id))
         if (i.variant_id) run('UPDATE variants SET stock=stock+? WHERE id=?', i.qty, i.variant_id);
-      run('UPDATE orders SET status=?,return_shift_id=?,returned_at=?,refund_method=?,refund_amount_c=? WHERE id=?',
-        b.exchange ? 'exchanged' : 'returned', shift.id, now(), refundMethod, refundAmount, o.id);
-      db.exec('COMMIT');
-    } catch (e) { db.exec('ROLLBACK'); throw e; }
+      run('UPDATE orders SET status=?,return_shift_id=?,returned_at=?,refund_method=?,refund_amount_c=?,paid_before_return_c=? WHERE id=?',
+        b.exchange ? 'exchanged' : 'returned', shift.id, now(), refundMethod, refundAmount, paidBeforeReturn, o.id);
+    });
     audit(u, b.exchange ? 'استبدال' : 'مرتجع', `${o.invoice} استرداد ${refundAmount / 100} ${refundMethod}`);
     return orderDetail(o.id, u);
   });
 
   // ---- customers / debts ----
-  route('GET', '/api/customers', () => q(`SELECT c.*,
-    COALESCE((SELECT SUM(total_c-paid_c) FROM orders WHERE customer_id=c.id AND pay_method='credit' AND status='completed'),0)
-    - COALESCE((SELECT SUM(amount_c) FROM customer_payments WHERE customer_id=c.id),0) AS debt_c
+  route('GET', '/api/customers', () => q(`SELECT c.*, ${debtExpr('c.id')} AS debt_c
     FROM customers c ORDER BY c.id DESC`));
   route('POST', '/api/customers/:id/pay', (b, u, p) => {
     const shift = openShift(); if (!shift) throw httpErr(409, 'افتح وردية الأول');
     const customer = one('SELECT * FROM customers WHERE id=?', p.id);
     if (!customer) throw httpErr(404, 'العميل غير موجود');
     const amount = toC(validMoney(b.amount, 'مبلغ السداد', { allowZero: false }));
-    const debt = one(`SELECT COALESCE((SELECT SUM(total_c-paid_c) FROM orders WHERE customer_id=? AND pay_method='credit' AND status='completed'),0)
-      - COALESCE((SELECT SUM(amount_c) FROM customer_payments WHERE customer_id=?),0) AS debt_c`, p.id, p.id).debt_c;
+    const debt = one(`SELECT ${debtExpr('?')} AS debt_c`, p.id, p.id, p.id).debt_c;
     if (debt <= 0) throw httpErr(409, 'لا يوجد مبلغ مستحق على العميل');
     if (amount > debt) throw httpErr(400, `السداد أكبر من المستحق على العميل (${debt / 100} جنيه)`);
     run('INSERT INTO customer_payments(customer_id,shift_id,amount_c,created_at) VALUES (?,?,?,?)', p.id, shift.id, amount, now());
@@ -350,9 +491,12 @@ function createServer(dataDir) {
   // ---- stocktake ----
   route('POST', '/api/stocktakes', (b, u) => {
     ownerOnly(u);
-    const r = run('INSERT INTO stocktakes(created_at) VALUES (?)', now());
-    const id = Number(r.lastInsertRowid);
-    for (const v of q('SELECT * FROM variants')) run('INSERT INTO stocktake_lines(stocktake_id,variant_id,system_qty) VALUES (?,?,?)', id, v.id, v.stock);
+    const id = tx(() => {
+      const r = run('INSERT INTO stocktakes(created_at) VALUES (?)', now());
+      const newId = Number(r.lastInsertRowid);
+      for (const v of q('SELECT * FROM variants')) run('INSERT INTO stocktake_lines(stocktake_id,variant_id,system_qty) VALUES (?,?,?)', newId, v.id, v.stock);
+      return newId;
+    });
     audit(u, 'بدء جرد', String(id));
     return stocktakeDetail(id);
   });
@@ -366,7 +510,18 @@ function createServer(dataDir) {
     ownerOnly(u);
     const st = one('SELECT * FROM stocktakes WHERE id=?', p.id); if (!st) throw httpErr(404, 'الجرد غير موجود');
     if (st.status !== 'open') throw httpErr(409, 'الجرد مطبق بالفعل');
-    for (const l of b.lines || []) run('UPDATE stocktake_lines SET counted_qty=? WHERE stocktake_id=? AND variant_id=?', validStock(l.counted), p.id, l.variant_id);
+    if (b.lines !== undefined && !Array.isArray(b.lines)) throw httpErr(400, 'سطور الجرد غير صالحة');
+    // Validate every line (count and that it belongs to this stocktake)
+    // before writing any of them, then save in one transaction.
+    const lines = (b.lines || []).map((l) => {
+      const counted = validStock(l && l.counted);
+      if (!one('SELECT id FROM stocktake_lines WHERE stocktake_id=? AND variant_id=?', p.id, l.variant_id))
+        throw httpErr(400, 'سطر جرد غير موجود في هذا الجرد');
+      return { variant_id: l.variant_id, counted };
+    });
+    tx(() => {
+      for (const l of lines) run('UPDATE stocktake_lines SET counted_qty=? WHERE stocktake_id=? AND variant_id=?', l.counted, p.id, l.variant_id);
+    });
     return stocktakeDetail(p.id);
   });
   route('POST', '/api/stocktakes/:id/apply', (b, u, p) => {
@@ -401,8 +556,7 @@ function createServer(dataDir) {
     const pieces = one(`SELECT COALESCE(SUM(oi.qty),0) n FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.status='completed' AND substr(o.created_at,1,10) BETWEEN ? AND ?`, from, to).n;
     const expenses = one('SELECT COALESCE(SUM(amount_c),0) s FROM expenses WHERE substr(created_at,1,10) BETWEEN ? AND ?', from, to).s;
     const purchases = one('SELECT COALESCE(SUM(amount_c),0) s FROM purchases WHERE substr(created_at,1,10) BETWEEN ? AND ?', from, to).s;
-    const debt = one(`SELECT COALESCE((SELECT SUM(total_c-paid_c) FROM orders WHERE pay_method='credit' AND status='completed'),0)
-      - COALESCE((SELECT SUM(amount_c) FROM customer_payments),0) d`).d;
+    const debt = one(`SELECT COALESCE(SUM(${debtExpr('c.id')}),0) d FROM customers c`).d;
     const low = q(`SELECT v.*,i.name item_name FROM variants v JOIN items i ON i.id=v.item_id WHERE v.stock<=? ORDER BY v.stock`, Number(setting('low_stock') || 3));
     return { from, to, ...o, pieces, expenses_c: expenses, purchases_c: purchases, net_profit_c: o.profit_c - expenses, debt_c: debt, low_stock: low };
   });
