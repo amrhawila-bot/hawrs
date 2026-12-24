@@ -29,6 +29,57 @@ INSERT OR IGNORE INTO counters(key,value) VALUES ('invoice',1000),('barcode',622
 INSERT OR IGNORE INTO settings(key,value) VALUES ('store_name','حورص'),('store_phone',''),('tax_percent','0'),('low_stock','3');
 `;
 
+// Backfill paid_before_return_c for legacy returned/exchanged credit orders
+// that predate the column. The amount is deposit + debt payments allocated
+// FIFO to the customer's credit orders (oldest first) using only payments
+// made up to that order's returned_at — never a copy of refund_amount_c,
+// which in old versions could be just the deposit. Earlier returned orders
+// consume only their recorded allocated payments, not their full balance,
+// so payments made after their return stay available to later orders.
+function backfillPaidBeforeReturn(db) {
+  const orders = db.prepare(
+    "SELECT id,customer_id,total_c,paid_c,status,returned_at,paid_before_return_c FROM orders WHERE pay_method='credit' AND customer_id IS NOT NULL ORDER BY customer_id,id"
+  ).all();
+  const byCustomer = new Map();
+  for (const o of orders) {
+    if (!byCustomer.has(o.customer_id)) byCustomer.set(o.customer_id, []);
+    byCustomer.get(o.customer_id).push(o);
+  }
+  const update = db.prepare('UPDATE orders SET paid_before_return_c=? WHERE id=?');
+  for (const [customerId, custOrders] of byCustomer) {
+    const payments = db.prepare(
+      'SELECT amount_c,created_at FROM customer_payments WHERE customer_id=? ORDER BY created_at,id'
+    ).all(customerId);
+    const targets = custOrders
+      .filter((o) => (o.status === 'returned' || o.status === 'exchanged') && o.paid_before_return_c === null)
+      .sort((a, b) => String(a.returned_at || '9999').localeCompare(String(b.returned_at || '9999')) || a.id - b.id);
+    for (const target of targets) {
+      let pool = payments
+        .filter((p) => !target.returned_at || String(p.created_at) <= String(target.returned_at))
+        .reduce((s, p) => s + p.amount_c, 0);
+      for (const o of custOrders) {
+        const cap = Math.max(o.total_c - o.paid_c, 0);
+        if (o.id === target.id) {
+          const paidBefore = o.paid_c + Math.min(cap, pool);
+          update.run(paidBefore, o.id);
+          o.paid_before_return_c = paidBefore;
+          break;
+        }
+        // An order already returned by the target's return time consumes
+        // only the payments recorded against it; one returned later (or
+        // still completed) was an open balance then and consumes FIFO.
+        const returnedByThen = (o.status === 'returned' || o.status === 'exchanged') &&
+          o.paid_before_return_c !== null &&
+          (!target.returned_at || !o.returned_at || String(o.returned_at) <= String(target.returned_at));
+        const consumption = returnedByThen
+          ? Math.min(Math.max(o.paid_before_return_c - o.paid_c, 0), cap)
+          : cap;
+        pool -= Math.min(consumption, pool);
+      }
+    }
+  }
+}
+
 function openDb(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'hawrs.db'));
@@ -39,6 +90,7 @@ function openDb(dataDir) {
   if (!orderCols.includes('refund_method')) db.exec('ALTER TABLE orders ADD COLUMN refund_method TEXT');
   if (!orderCols.includes('refund_amount_c')) db.exec('ALTER TABLE orders ADD COLUMN refund_amount_c INTEGER');
   if (!orderCols.includes('paid_before_return_c')) db.exec('ALTER TABLE orders ADD COLUMN paid_before_return_c INTEGER');
+  backfillPaidBeforeReturn(db);
   return db;
 }
-module.exports = { openDb };
+module.exports = { openDb, backfillPaidBeforeReturn };

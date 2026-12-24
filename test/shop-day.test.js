@@ -300,6 +300,47 @@ function check(name, cond, extra) { assert(cond, name + ' ' + (extra || '')); pa
     customers.find((c) => c.phone === '01000000078').debt_c === -2000);
   check('store-credit refund keeps deposit cash, expected 20', (await expectedNow()) === 2000);
 
+  // Two credit orders, same customer: first partly paid then returned, then
+  // second fully paid and returned. Payments after the first return belong
+  // to the second order only; each refund equals what was paid on that
+  // order itself (50 then 100), never retroactively absorbed by the first.
+  const custByPhone = async (phone) =>
+    (await api('GET', '/api/customers', null, owner)).data.find((c) => c.phone === phone);
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل فاتورتين', customer_phone: '01000000079' });
+  const pairFirstId = r.data.id;
+  let pairCust = await custByPhone('01000000079');
+  await api('POST', `/api/customers/${pairCust.id}/pay`, { amount: 30 }, cashier);
+  r = await api('POST', `/api/orders/${pairFirstId}/return`, {}, owner);
+  check('pair: first credit return refunds its own 50 (20+30)',
+    r.status === 200 && r.data.refund_amount_c === 5000 && r.data.paid_before_return_c === 5000);
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل فاتورتين', customer_phone: '01000000079' });
+  const pairSecondId = r.data.id;
+  await api('POST', `/api/customers/${pairCust.id}/pay`, { amount: 80 }, cashier);
+  r = await api('POST', `/api/orders/${pairSecondId}/return`, {}, owner);
+  check('pair: second credit return refunds its own 100 (20+80), old payments not re-pooled',
+    r.status === 200 && r.data.refund_amount_c === 10000 && r.data.paid_before_return_c === 10000,
+    JSON.stringify({ refund: r.data.refund_amount_c, paidBefore: r.data.paid_before_return_c }));
+  pairCust = await custByPhone('01000000079');
+  check('pair: final debt 0 after both settled and returned', pairCust.debt_c === 0);
+  check('pair: drawer expected unchanged at 20', (await expectedNow()) === 2000);
+
+  // Same pair fully settled before each return: 100 refunded each time.
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل تسوية كاملة', customer_phone: '01000000080' });
+  const fullFirstId = r.data.id;
+  let fullCust = await custByPhone('01000000080');
+  await api('POST', `/api/customers/${fullCust.id}/pay`, { amount: 80 }, cashier);
+  r = await api('POST', `/api/orders/${fullFirstId}/return`, {}, owner);
+  check('full pair: first settled credit return refunds 100',
+    r.status === 200 && r.data.refund_amount_c === 10000 && r.data.paid_before_return_c === 10000);
+  r = await sellRet({ pay_method: 'credit', paid: 20, customer_name: 'عميل تسوية كاملة', customer_phone: '01000000080' });
+  const fullSecondId = r.data.id;
+  await api('POST', `/api/customers/${fullCust.id}/pay`, { amount: 80 }, cashier);
+  r = await api('POST', `/api/orders/${fullSecondId}/return`, {}, owner);
+  check('full pair: second settled credit return refunds 100',
+    r.status === 200 && r.data.refund_amount_c === 10000 && r.data.paid_before_return_c === 10000);
+  fullCust = await custByPhone('01000000080');
+  check('full pair: final debt 0', fullCust.debt_c === 0);
+
   // ---- Restore validation: incomplete backups rejected, data untouched ----
   const goodBackup = (await api('GET', '/api/backup', null, owner)).data;
   const itemCountBefore = (await api('GET', '/api/items', null, owner)).data.length;
@@ -326,6 +367,67 @@ function check(name, cond, extra) { assert(cond, name + ' ' + (extra || '')); pa
   r = await api('GET', '/api/items', null, owner2);
   check('restored data: marker gone, return item present',
     !r.data.some((i) => i.name === 'علامة بعد النسخة') && r.data.some((i) => i.name === 'صنف مرتجع'));
+
+  // Legacy backup without paid_before_return_c: the pair customer's first
+  // return was a 50 store credit (deposit 20 + payment 30), the second a
+  // 100 cash refund (deposit 20 + payment 80). Restoring must recompute
+  // paid_before_return_c FIFO up to each returned_at (5000 then 10000),
+  // leaving exactly the 50 store credit as debt -5000, not -8000.
+  const legacyBackup = JSON.parse(JSON.stringify(goodBackup));
+  for (const o of legacyBackup.tables.orders) delete o.paid_before_return_c;
+  const legacyCust = legacyBackup.tables.customers.find((c) => c.phone === '01000000079');
+  const legacyOrders = legacyBackup.tables.orders
+    .filter((o) => o.customer_id === legacyCust.id).sort((a, b) => a.id - b.id);
+  const legacyPayments = legacyBackup.tables.customer_payments
+    .filter((p) => p.customer_id === legacyCust.id).sort((a, b) => a.id - b.id);
+  legacyOrders[0].refund_method = 'credit';
+  legacyPayments[0].created_at = '2026-01-01T10:00:00.000Z';
+  legacyOrders[0].returned_at = '2026-01-01T11:00:00.000Z';
+  legacyPayments[1].created_at = '2026-01-01T12:00:00.000Z';
+  legacyOrders[1].returned_at = '2026-01-01T13:00:00.000Z';
+  r = await api('POST', '/api/restore', legacyBackup, owner2);
+  check('legacy backup without paid_before_return_c restores', r.status === 200 && r.data.ok === true);
+  r = await api('POST', '/api/login', { pin: '1234' });
+  const owner3 = r.data.token;
+  const legacyRestored = (await api('GET', '/api/orders?q=01000000079', null, owner3)).data
+    .sort((a, b) => a.id - b.id);
+  check('legacy restore backfills paid_before_return_c FIFO (5000 then 10000)',
+    legacyRestored.length === 2 &&
+    legacyRestored[0].paid_before_return_c === 5000 &&
+    legacyRestored[1].paid_before_return_c === 10000,
+    JSON.stringify(legacyRestored.map((o) => o.paid_before_return_c)));
+  customers = (await api('GET', '/api/customers', null, owner3)).data;
+  check('legacy restore debt is exactly -50 store credit',
+    customers.find((c) => c.phone === '01000000079').debt_c === -5000,
+    String(customers.find((c) => c.phone === '01000000079').debt_c));
+
+  // Legacy database migration: an orders table predating the column gains
+  // it on open, and the returned credit order is backfilled FIFO up to its
+  // returned_at (deposit 20 + payment 30 = 5000; a later 80 payment for a
+  // second order does not leak into the first).
+  const { DatabaseSync } = require('node:sqlite');
+  const { openDb } = require('../src/db');
+  const legacyDir = path.join(tmp, 'legacy-db');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const rawDb = new DatabaseSync(path.join(legacyDir, 'hawrs.db'));
+  rawDb.exec(`CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT UNIQUE, address TEXT, created_at TEXT NOT NULL);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice TEXT UNIQUE NOT NULL, shift_id INTEGER, user_id INTEGER, customer_id INTEGER, customer_name TEXT, customer_phone TEXT,
+      subtotal_c INTEGER NOT NULL, discount_c INTEGER NOT NULL DEFAULT 0, coupon_code TEXT, tax_c INTEGER NOT NULL DEFAULT 0, total_c INTEGER NOT NULL, cogs_c INTEGER NOT NULL, profit_c INTEGER NOT NULL,
+      pay_method TEXT NOT NULL, paid_c INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'completed',
+      return_shift_id INTEGER, returned_at TEXT, refund_method TEXT, refund_amount_c INTEGER, created_at TEXT NOT NULL);
+    CREATE TABLE customer_payments (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL, shift_id INTEGER, amount_c INTEGER NOT NULL, created_at TEXT NOT NULL);`);
+  rawDb.prepare("INSERT INTO customers(id,name,phone,created_at) VALUES (1,'قديم','01000000081','2026-01-01T09:00:00.000Z')").run();
+  rawDb.prepare(`INSERT INTO orders(id,invoice,customer_id,subtotal_c,total_c,cogs_c,profit_c,pay_method,paid_c,status,returned_at,refund_method,refund_amount_c,created_at)
+    VALUES (1,'INV-9001',1,10000,10000,4000,6000,'credit',2000,'returned','2026-01-01T11:00:00.000Z','credit',5000,'2026-01-01T09:30:00.000Z'),
+           (2,'INV-9002',1,10000,10000,4000,6000,'credit',2000,'completed',NULL,NULL,NULL,'2026-01-01T12:30:00.000Z')`).run();
+  rawDb.prepare(`INSERT INTO customer_payments(customer_id,amount_c,created_at) VALUES
+    (1,3000,'2026-01-01T10:00:00.000Z'),(1,8000,'2026-01-01T12:00:00.000Z')`).run();
+  rawDb.close();
+  const migratedDb = openDb(legacyDir);
+  const migratedOrder = migratedDb.prepare('SELECT paid_before_return_c FROM orders WHERE id=1').get();
+  check('legacy DB migration adds column and backfills 5000 up to returned_at',
+    migratedOrder.paid_before_return_c === 5000, String(migratedOrder.paid_before_return_c));
+  migratedDb.close();
 
   // Restart stays activated, data persists
   await new Promise((res) => server.close(res));

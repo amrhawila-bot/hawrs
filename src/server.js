@@ -3,7 +3,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { openDb } = require('./db');
+const { openDb, backfillPaidBeforeReturn } = require('./db');
 const { machineId, verifyActivationCode } = require('./license');
 
 const now = () => new Date().toISOString();
@@ -93,13 +93,20 @@ function createServer(dataDir) {
   }
   // Debt payments carry no order link (the UI pays the customer's total debt),
   // so allocate them FIFO to the customer's credit orders, oldest first.
+  // A returned/exchanged order consumes only the payments recorded against
+  // it at its return (paid_before_return_c minus its deposit), never its
+  // full unpaid balance: payments made after that return belong to later
+  // orders, not retroactively to the returned one.
   function allocatedPayments(order) {
     if (!order.customer_id) return 0;
     let pool = one('SELECT COALESCE(SUM(amount_c),0) s FROM customer_payments WHERE customer_id=?', order.customer_id).s;
-    for (const o of q("SELECT id,total_c,paid_c FROM orders WHERE customer_id=? AND pay_method='credit' ORDER BY id", order.customer_id)) {
-      const alloc = Math.min(Math.max(o.total_c - o.paid_c, 0), pool);
-      if (o.id === order.id) return alloc;
-      pool -= alloc;
+    for (const o of q("SELECT id,total_c,paid_c,status,paid_before_return_c FROM orders WHERE customer_id=? AND pay_method='credit' ORDER BY id", order.customer_id)) {
+      const cap = Math.max(o.total_c - o.paid_c, 0);
+      if (o.id === order.id) return Math.min(cap, pool);
+      const consumption = (o.status === 'returned' || o.status === 'exchanged')
+        ? Math.min(Math.max((o.paid_before_return_c ?? o.paid_c) - o.paid_c, 0), cap)
+        : cap;
+      pool -= Math.min(consumption, pool);
     }
     return 0;
   }
@@ -197,6 +204,10 @@ function createServer(dataDir) {
           run(`INSERT INTO ${t}(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...cols.map((c) => row[c]));
         }
       }
+      // A legacy backup may predate paid_before_return_c; recompute it for
+      // returned credit orders (FIFO up to each returned_at) inside the
+      // same transaction so restored debt balances are correct.
+      backfillPaidBeforeReturn(db);
     });
   }
 
